@@ -63,8 +63,17 @@ function copyDir(a, b) {
   }
 }
 
-// A decrypted MCLA save starts 00 00 00 0E 00 00 00 09
-const isPlain = b => b.length > 16 && b[0] === 0 && b[1] === 0 && b[2] === 0 && b[3] === 0x0e && b[7] === 0x09;
+// Encrypted data looks random (entropy ~8); a decrypted save is far lower.
+function entropy(b) {
+  const n = Math.min(b.length, 65536);
+  if (n < 1024) return 8;
+  const c = new Uint32Array(256);
+  for (let i = 0; i < n; i++) c[b[i]]++;
+  let h = 0;
+  for (let i = 0; i < 256; i++) if (c[i]) { const p = c[i] / n; h -= p * Math.log2(p); }
+  return h;
+}
+const isPlain = b => entropy(b) < 7.0;
 const magic = b => b.length > 4 ? b.slice(0, 4).toString('latin1') : '';
 
 // Copy a save folder to a temp folder that keeps the SAME folder name, then decrypt it there.
@@ -106,7 +115,10 @@ ipcMain.handle('save:open', async (e) => {
   const w = await workCopy(dir, pfd, path.basename(file));
   const wf = path.join(w.sub, path.basename(file));
   const dec = fs.existsSync(wf) ? fs.readFileSync(wf) : Buffer.alloc(0);
-  if (!isPlain(dec)) return { error: 'Decrypt did not work. pfdtool said: ' + (w.log || 'nothing').slice(0, 400), log: w.log };
+  if (!isPlain(dec)) {
+    const info = '\nSize ' + dec.length + ', entropy before ' + entropy(bytes).toFixed(2) + ' after ' + entropy(dec).toFixed(2) + ', unchanged=' + (Buffer.compare(dec, bytes) === 0) + '\nFiles in work folder: ' + fs.readdirSync(w.sub).join(', ') + '\nGame code: ' + gameId(dir);
+    return { error: 'Decrypt did not work. Details below.', log: (w.log || 'pfdtool printed nothing') + info };
+  }
   sess = { kind: 'ps3', file, dir, pfd };
   send(100, 'Decrypted and loaded');
   return { kind: 'ps3', bytes: dec, log: w.log };

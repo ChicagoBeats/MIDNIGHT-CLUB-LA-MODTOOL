@@ -187,7 +187,7 @@ if(window.mclaPS3){
   $("dopen").onclick=async()=>{$("dopen").disabled=$("dsave").disabled=true;$("dbar").value=0;msg("Starting...");
     try{const r=await mclaPS3.open();
       if(!r){msg("Cancelled.");return}
-      if(r.error){$("dlog").textContent=r.log||"";msg(r.error,"w");return}
+      if(r.error){$("dlog").textContent=r.log||"";document.querySelector("#dcard details").open=true;msg(r.error,"w");return}
       const u=new Uint8Array(r.bytes);
       if(r.kind==="xbox"){buf=u;fname="mc4.sav";stfs=parseSTFS(buf);payload=stfs.out;orig=new Uint8Array(payload);init()}
       else loadRaw(u,"RAGE.SAV");
@@ -199,7 +199,7 @@ if(window.mclaPS3){
   $("dsave").onclick=async()=>{$("dopen").disabled=$("dsave").disabled=true;$("dbar").value=0;msg("Starting...");
     try{const r=await mclaPS3.save(buildOut());
       $("dlog").textContent=r.log||"";
-      if(r.error)msg(r.error,"w");
+      if(r.error){document.querySelector("#dcard details").open=true;msg(r.error,"w")}
       else msg("Saved. A backup of your old save was kept here: "+r.backup+". Copy the save folder to your USB stick and import it on the PS3.","ok")
     }catch(x){msg("Error: "+x,"w")}finally{$("dopen").disabled=false;$("dsave").disabled=false}}}
 </script></main></body></html>
