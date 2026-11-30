@@ -19,5 +19,5 @@ jobs:
         run: npm run dist
       - uses: actions/upload-artifact@v4
         with:
-          name: MCLA_ModTool_2
-          path: dist/MCLA_ModTool_2.exe
+          name: MCLA_ModTool_3
+          path: dist/MCLA_ModTool_3.exe
