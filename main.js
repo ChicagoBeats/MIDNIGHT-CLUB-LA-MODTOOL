@@ -3,6 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { execFile } = require('child_process');
+const embedded = require('./embedded.js');
 
 let sess = null; // { kind: 'ps3' | 'raw' | 'xbox', file, dir, pfd }
 
@@ -20,13 +21,39 @@ function findPfd() {
   return null;
 }
 
-function run(pfd, flag, target) {
+// Use a pfdtool folder if one exists, otherwise unpack the embedded copy.
+function getPfd() {
+  const found = findPfd();
+  if (found) return found;
+  const dir = path.join(app.getPath('userData'), 'pfdtool');
+  fs.mkdirSync(dir, { recursive: true });
+  const files = { 'pfdtool.exe': embedded.exe, 'games.conf': embedded.games, 'global.conf': embedded.global };
+  for (const [name, b64] of Object.entries(files)) {
+    const buf = Buffer.from(b64, 'base64'), p = path.join(dir, name);
+    if (!fs.existsSync(p) || fs.statSync(p).size !== buf.length) fs.writeFileSync(p, buf);
+  }
+  return dir;
+}
+
+function run(pfd, args) {
   return new Promise(resolve => {
-    execFile(path.join(pfd, 'pfdtool.exe'), [flag, target],
+    execFile(path.join(pfd, 'pfdtool.exe'), args,
       { cwd: pfd, windowsHide: true, timeout: 180000 },
       (err, stdout, stderr) => resolve({ err, out: (stdout || '') + (stderr || '') + (err ? '\n' + err.message : '') }));
   });
 }
+
+// Game code (e.g. BLUS30190) from PARAM.SFO, else from the folder name.
+function gameId(dir) {
+  try {
+    const s = fs.readFileSync(path.join(dir, 'PARAM.SFO')).toString('latin1');
+    const m = s.match(/(?:BL|BC|NP)[A-Z]{2}\d{5}/);
+    if (m) return m[0];
+  } catch (_) {}
+  const m2 = path.basename(dir).match(/^[A-Z]{4}\d{5}/);
+  return m2 ? m2[0] : 'BLUS30190';
+}
+const fails = t => (t.match(/FAIL/g) || []).length;
 
 function copyDir(a, b) {
   fs.mkdirSync(b, { recursive: true });
@@ -36,16 +63,25 @@ function copyDir(a, b) {
   }
 }
 
-// A decrypted MCLA save starts 00 00 00 0E 00 00 00 09
-const isPlain = b => b.length > 16 && b[0] === 0 && b[1] === 0 && b[2] === 0 && b[3] === 0x0e && b[7] === 0x09;
+// Encrypted data looks random (entropy ~8); a decrypted save is far lower.
+function entropy(b) {
+  const n = Math.min(b.length, 65536);
+  if (n < 1024) return 8;
+  const c = new Uint32Array(256);
+  for (let i = 0; i < n; i++) c[b[i]]++;
+  let h = 0;
+  for (let i = 0; i < 256; i++) if (c[i]) { const p = c[i] / n; h -= p * Math.log2(p); }
+  return h;
+}
+const isPlain = b => entropy(b) < 7.0;
 const magic = b => b.length > 4 ? b.slice(0, 4).toString('latin1') : '';
 
 // Copy a save folder to a temp folder that keeps the SAME folder name, then decrypt it there.
-async function workCopy(dir, pfd) {
+async function workCopy(dir, pfd, name) {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'mcla-'));
   const sub = path.join(parent, path.basename(dir));
   copyDir(dir, sub);
-  const r = await run(pfd, '-d', sub);
+  const r = await run(pfd, ['-g', gameId(dir), '-d', sub, name]);
   return { parent, sub, log: r.out };
 }
 
@@ -73,14 +109,16 @@ ipcMain.handle('save:open', async (e) => {
   // Encrypted PS3 save
   if (!fs.existsSync(path.join(dir, 'PARAM.PFD')) || !fs.existsSync(path.join(dir, 'PARAM.SFO')))
     return { error: 'This file looks encrypted, but PARAM.PFD and PARAM.SFO are not in the same folder. Keep the whole save folder together.' };
-  const pfd = findPfd();
-  if (!pfd) return { error: 'pfdtool was not found inside the app. The build is missing the vendor/pfdtool files.' };
+  const pfd = getPfd();
   send(15, 'Copying save to a work folder');
   send(30, 'Decrypting with pfdtool');
-  const w = await workCopy(dir, pfd);
+  const w = await workCopy(dir, pfd, path.basename(file));
   const wf = path.join(w.sub, path.basename(file));
   const dec = fs.existsSync(wf) ? fs.readFileSync(wf) : Buffer.alloc(0);
-  if (!isPlain(dec)) return { error: 'Decrypt did not work. pfdtool said: ' + (w.log || 'nothing').slice(0, 400), log: w.log };
+  if (!isPlain(dec)) {
+    const info = '\nSize ' + dec.length + ', entropy before ' + entropy(bytes).toFixed(2) + ' after ' + entropy(dec).toFixed(2) + ', unchanged=' + (Buffer.compare(dec, bytes) === 0) + '\nFiles in work folder: ' + fs.readdirSync(w.sub).join(', ') + '\nGame code: ' + gameId(dir);
+    return { error: 'Decrypt did not work. Details below.', log: (w.log || 'pfdtool printed nothing') + info };
+  }
   sess = { kind: 'ps3', file, dir, pfd };
   send(100, 'Decrypted and loaded');
   return { kind: 'ps3', bytes: dec, log: w.log };
@@ -105,15 +143,21 @@ ipcMain.handle('save:write', async (e, data) => {
     const backup = dir + '_BACKUP_' + stamp;
     copyDir(dir, backup);
     send(15, 'Preparing a work copy and decrypting it');
-    const w = await workCopy(dir, pfd);
+    const gid = gameId(dir);
+    const base = await run(pfd, ['-g', gid, '-c', dir]);
+    const w = await workCopy(dir, pfd, name);
     send(40, 'Writing your edits');
     fs.writeFileSync(path.join(w.sub, name), bytes);
     send(50, 'Encrypting with pfdtool');
-    const enc = await run(pfd, '-e', w.sub);
+    const enc = await run(pfd, ['-g', gid, '-e', w.sub, name]);
     const encBytes = fs.readFileSync(path.join(w.sub, name));
     if (isPlain(encBytes)) return { error: 'Encrypt did not run. Your save folder was NOT changed. pfdtool said: ' + enc.out.slice(0, 400), log: enc.out };
-    send(70, 'Checking the encrypted result (decrypting a copy)');
-    const chk = await workCopy(w.sub, pfd);
+    send(62, 'Verifying the signatures (pfdtool check)');
+    const res = await run(pfd, ['-g', gid, '-c', w.sub]);
+    if (fails(res.out) > fails(base.out))
+      return { error: 'Signature check failed after encrypting. Your save folder was NOT changed.', log: 'BEFORE:\n' + base.out + '\nAFTER:\n' + res.out };
+    send(72, 'Checking the encrypted result (decrypting a copy)');
+    const chk = await workCopy(w.sub, pfd, name);
     const back = fs.readFileSync(path.join(chk.sub, name));
     const n = Math.min(back.length, bytes.length);
     if (n < 400000 || Buffer.compare(back.subarray(0, n), bytes.subarray(0, n)) !== 0)
@@ -121,7 +165,7 @@ ipcMain.handle('save:write', async (e, data) => {
     send(90, 'Writing the encrypted save into your save folder');
     copyDir(w.sub, dir);
     send(100, 'Saved and encrypted');
-    return { ok: true, backup, log: enc.out };
+    return { ok: true, backup, log: 'Game code: ' + gid + '\n' + enc.out + '\n' + res.out };
   } catch (err) {
     return { error: 'Save failed: ' + err.message };
   }
@@ -130,7 +174,7 @@ ipcMain.handle('save:write', async (e, data) => {
 
 // ---- R35 mod installer: copies carchive_cache2.rpf into the game folder ----
 function findGameRoot(start) {
-  const has = d => { try { return fs.readdirSync(d).some(f => /^xarchive_.*\.rpf$/i.test(f)); } catch (_) { return false; } };
+  const has = d => { try { return fs.readdirSync(d).some(f => /^[xc]archive_.*\.rpf$/i.test(f)); } catch (_) { return false; } };
   const walk = (d, depth) => {
     if (has(d)) return d;
     if (depth === 0) return null;
@@ -151,7 +195,7 @@ ipcMain.handle('mod:install', async (e) => {
   if (b.canceled || !b.filePaths.length) return null;
   send(2, 'Looking for the game folder');
   const root = findGameRoot(b.filePaths[0]);
-  if (!root) return { error: 'I could not find the game files in that folder (no xarchive_*.rpf files within 4 levels). Pick the game folder that contains PS3_GAME, or the USRDIR folder itself. If your game is an ISO, it must be extracted first.' };
+  if (!root) return { error: 'I could not find the game files in that folder (no carchive_*.rpf or xarchive_*.rpf files within 4 levels). Pick the game folder that contains PS3_GAME, or the USRDIR folder itself. If your game is an ISO, it must be extracted first.' };
   const dest = path.join(root, 'carchive_cache2.rpf');
   try {
     const size = fs.statSync(srcFile).size;
@@ -171,13 +215,31 @@ ipcMain.handle('mod:install', async (e) => {
   } catch (err) { return { error: 'Install failed: ' + err.message }; }
 });
 
+// Old graphics drivers can show a blank white window; software rendering avoids that.
+app.disableHardwareAcceleration();
+
 function createWindow() {
   const win = new BrowserWindow({
-    width: 980, height: 920, autoHideMenuBar: true, title: 'MCLA ModTool 2',
+    width: 980, height: 900, autoHideMenuBar: true, title: 'MCLA ModTool 2', backgroundColor: '#f4f4f6',
     webPreferences: { contextIsolation: true, nodeIntegration: false, preload: path.join(__dirname, 'preload.js') }
   });
-  win.loadFile(path.join(__dirname, 'index.html'));
+  const page = path.join(__dirname, 'index.html');
+  win.webContents.on('did-fail-load', (_e, code, desc, url) =>
+    dialog.showErrorBox('MCLA ModTool 2', 'Could not load the page: ' + desc + ' (' + code + ')\n' + url));
+  win.webContents.on('render-process-gone', (_e, d) =>
+    dialog.showErrorBox('MCLA ModTool 2', 'The window crashed: ' + d.reason + '. Close the tool and open it again.'));
+  // Press F12 to open the developer console (useful for error photos).
+  win.webContents.on('before-input-event', (_e, input) => {
+    if (input.type === 'keyDown' && input.key === 'F12') win.webContents.toggleDevTools();
+  });
+  if (!fs.existsSync(page)) {
+    dialog.showErrorBox('MCLA ModTool 2', 'index.html is missing from the app. Folder: ' + __dirname + '\nFiles: ' + fs.readdirSync(__dirname).join(', '));
+    return;
+  }
+  win.loadFile(page);
 }
+
+process.on('uncaughtException', err => { try { dialog.showErrorBox('MCLA ModTool 2', 'Unexpected error: ' + err.message); } catch (_) {} });
 
 app.whenReady().then(createWindow);
 app.on('window-all-closed', () => app.quit());
