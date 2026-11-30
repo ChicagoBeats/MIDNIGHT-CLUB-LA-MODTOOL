@@ -3,7 +3,6 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { execFile } = require('child_process');
-const embedded = require('./embedded.js');
 
 let sess = null; // { kind: 'ps3' | 'raw' | 'xbox', file, dir, pfd }
 
@@ -21,39 +20,13 @@ function findPfd() {
   return null;
 }
 
-// Use a pfdtool folder if one exists, otherwise unpack the embedded copy.
-function getPfd() {
-  const found = findPfd();
-  if (found) return found;
-  const dir = path.join(app.getPath('userData'), 'pfdtool');
-  fs.mkdirSync(dir, { recursive: true });
-  const files = { 'pfdtool.exe': embedded.exe, 'games.conf': embedded.games, 'global.conf': embedded.global };
-  for (const [name, b64] of Object.entries(files)) {
-    const buf = Buffer.from(b64, 'base64'), p = path.join(dir, name);
-    if (!fs.existsSync(p) || fs.statSync(p).size !== buf.length) fs.writeFileSync(p, buf);
-  }
-  return dir;
-}
-
-function run(pfd, args) {
+function run(pfd, flag, target) {
   return new Promise(resolve => {
-    execFile(path.join(pfd, 'pfdtool.exe'), args,
+    execFile(path.join(pfd, 'pfdtool.exe'), [flag, target],
       { cwd: pfd, windowsHide: true, timeout: 180000 },
       (err, stdout, stderr) => resolve({ err, out: (stdout || '') + (stderr || '') + (err ? '\n' + err.message : '') }));
   });
 }
-
-// Game code (e.g. BLUS30190) from PARAM.SFO, else from the folder name.
-function gameId(dir) {
-  try {
-    const s = fs.readFileSync(path.join(dir, 'PARAM.SFO')).toString('latin1');
-    const m = s.match(/(?:BL|BC|NP)[A-Z]{2}\d{5}/);
-    if (m) return m[0];
-  } catch (_) {}
-  const m2 = path.basename(dir).match(/^[A-Z]{4}\d{5}/);
-  return m2 ? m2[0] : 'BLUS30190';
-}
-const fails = t => (t.match(/FAIL/g) || []).length;
 
 function copyDir(a, b) {
   fs.mkdirSync(b, { recursive: true });
@@ -63,25 +36,16 @@ function copyDir(a, b) {
   }
 }
 
-// Encrypted data looks random (entropy ~8); a decrypted save is far lower.
-function entropy(b) {
-  const n = Math.min(b.length, 65536);
-  if (n < 1024) return 8;
-  const c = new Uint32Array(256);
-  for (let i = 0; i < n; i++) c[b[i]]++;
-  let h = 0;
-  for (let i = 0; i < 256; i++) if (c[i]) { const p = c[i] / n; h -= p * Math.log2(p); }
-  return h;
-}
-const isPlain = b => entropy(b) < 7.0;
+// A decrypted MCLA save starts 00 00 00 0E 00 00 00 09
+const isPlain = b => b.length > 16 && b[0] === 0 && b[1] === 0 && b[2] === 0 && b[3] === 0x0e && b[7] === 0x09;
 const magic = b => b.length > 4 ? b.slice(0, 4).toString('latin1') : '';
 
 // Copy a save folder to a temp folder that keeps the SAME folder name, then decrypt it there.
-async function workCopy(dir, pfd, name) {
+async function workCopy(dir, pfd) {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'mcla-'));
   const sub = path.join(parent, path.basename(dir));
   copyDir(dir, sub);
-  const r = await run(pfd, ['-g', gameId(dir), '-d', sub, name]);
+  const r = await run(pfd, '-d', sub);
   return { parent, sub, log: r.out };
 }
 
@@ -109,16 +73,14 @@ ipcMain.handle('save:open', async (e) => {
   // Encrypted PS3 save
   if (!fs.existsSync(path.join(dir, 'PARAM.PFD')) || !fs.existsSync(path.join(dir, 'PARAM.SFO')))
     return { error: 'This file looks encrypted, but PARAM.PFD and PARAM.SFO are not in the same folder. Keep the whole save folder together.' };
-  const pfd = getPfd();
+  const pfd = findPfd();
+  if (!pfd) return { error: 'pfdtool was not found inside the app. The build is missing the vendor/pfdtool files.' };
   send(15, 'Copying save to a work folder');
   send(30, 'Decrypting with pfdtool');
-  const w = await workCopy(dir, pfd, path.basename(file));
+  const w = await workCopy(dir, pfd);
   const wf = path.join(w.sub, path.basename(file));
   const dec = fs.existsSync(wf) ? fs.readFileSync(wf) : Buffer.alloc(0);
-  if (!isPlain(dec)) {
-    const info = '\nSize ' + dec.length + ', entropy before ' + entropy(bytes).toFixed(2) + ' after ' + entropy(dec).toFixed(2) + ', unchanged=' + (Buffer.compare(dec, bytes) === 0) + '\nFiles in work folder: ' + fs.readdirSync(w.sub).join(', ') + '\nGame code: ' + gameId(dir);
-    return { error: 'Decrypt did not work. Details below.', log: (w.log || 'pfdtool printed nothing') + info };
-  }
+  if (!isPlain(dec)) return { error: 'Decrypt did not work. pfdtool said: ' + (w.log || 'nothing').slice(0, 400), log: w.log };
   sess = { kind: 'ps3', file, dir, pfd };
   send(100, 'Decrypted and loaded');
   return { kind: 'ps3', bytes: dec, log: w.log };
@@ -143,21 +105,15 @@ ipcMain.handle('save:write', async (e, data) => {
     const backup = dir + '_BACKUP_' + stamp;
     copyDir(dir, backup);
     send(15, 'Preparing a work copy and decrypting it');
-    const gid = gameId(dir);
-    const base = await run(pfd, ['-g', gid, '-c', dir]);
-    const w = await workCopy(dir, pfd, name);
+    const w = await workCopy(dir, pfd);
     send(40, 'Writing your edits');
     fs.writeFileSync(path.join(w.sub, name), bytes);
     send(50, 'Encrypting with pfdtool');
-    const enc = await run(pfd, ['-g', gid, '-e', w.sub, name]);
+    const enc = await run(pfd, '-e', w.sub);
     const encBytes = fs.readFileSync(path.join(w.sub, name));
     if (isPlain(encBytes)) return { error: 'Encrypt did not run. Your save folder was NOT changed. pfdtool said: ' + enc.out.slice(0, 400), log: enc.out };
-    send(62, 'Verifying the signatures (pfdtool check)');
-    const res = await run(pfd, ['-g', gid, '-c', w.sub]);
-    if (fails(res.out) > fails(base.out))
-      return { error: 'Signature check failed after encrypting. Your save folder was NOT changed.', log: 'BEFORE:\n' + base.out + '\nAFTER:\n' + res.out };
-    send(72, 'Checking the encrypted result (decrypting a copy)');
-    const chk = await workCopy(w.sub, pfd, name);
+    send(70, 'Checking the encrypted result (decrypting a copy)');
+    const chk = await workCopy(w.sub, pfd);
     const back = fs.readFileSync(path.join(chk.sub, name));
     const n = Math.min(back.length, bytes.length);
     if (n < 400000 || Buffer.compare(back.subarray(0, n), bytes.subarray(0, n)) !== 0)
@@ -165,7 +121,7 @@ ipcMain.handle('save:write', async (e, data) => {
     send(90, 'Writing the encrypted save into your save folder');
     copyDir(w.sub, dir);
     send(100, 'Saved and encrypted');
-    return { ok: true, backup, log: 'Game code: ' + gid + '\n' + enc.out + '\n' + res.out };
+    return { ok: true, backup, log: enc.out };
   } catch (err) {
     return { error: 'Save failed: ' + err.message };
   }
